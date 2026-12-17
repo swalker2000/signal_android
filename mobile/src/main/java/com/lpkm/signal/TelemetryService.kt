@@ -26,6 +26,7 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import org.json.JSONObject
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -58,7 +59,9 @@ class TelemetryService : Service() {
     private var confirmedVehicleId: String? = null
     private var usbTransport = false
     private var usbHold = false
+    private var wifiTransport = false
     private lateinit var usb: UsbBoard
+    private var wifi: WifiBoard? = null
     private val lastButtonAt = LongArray(3)
 
     private val wakeLock by lazy {
@@ -70,6 +73,10 @@ class TelemetryService : Service() {
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             mainHandler.post { handleConnection(gatt, status, newState) }
+        }
+
+        override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            Log.i(TAG, "BLE PHY tx=$txPhy rx=$rxPhy status=$status")
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -199,6 +206,19 @@ class TelemetryService : Service() {
             SettingsStore(this).saveVehicle("", "")
         }
         acceptVehicleIntent(intent)
+        val mode = boardLink()
+        if (mode != BoardLink.USB) usbHold = false
+        if (mode != BoardLink.WIFI) stopWifi()
+        if (mode == BoardLink.WIFI) {
+            if (usbTransport) {
+                usbTransport = false
+                connected = false
+            }
+            closeGatt()
+            connecting = false
+            startWifi()
+            return START_STICKY
+        }
         if (usbTransport) {
             if (!address.isNullOrBlank()) {
                 currentAddress = address
@@ -207,7 +227,7 @@ class TelemetryService : Service() {
             return START_STICKY
         }
 
-        if (saved?.usbLink == true) {
+        if (mode == BoardLink.USB) {
             if (!usbHold) {
                 usbHold = true
                 closeGatt()
@@ -242,6 +262,7 @@ class TelemetryService : Service() {
         mainHandler.removeCallbacksAndMessages(RETRY)
         mainHandler.removeCallbacksAndMessages(TIMEOUT)
         if (::usb.isInitialized) usb.stop()
+        stopWifi()
         closeGatt()
         if (wakeLock.isHeld) wakeLock.release()
         super.onDestroy()
@@ -296,6 +317,11 @@ class TelemetryService : Service() {
     private fun handleConnection(gatt: BluetoothGatt, status: Int, newState: Int) {
         if (usbTransport || gatt != this.gatt) return
         if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+            gatt.setPreferredPhy(
+                BluetoothDevice.PHY_LE_1M or BluetoothDevice.PHY_LE_CODED,
+                BluetoothDevice.PHY_LE_1M or BluetoothDevice.PHY_LE_CODED,
+                BluetoothDevice.PHY_OPTION_S8,
+            )
             mainHandler.removeCallbacksAndMessages(TIMEOUT)
             val link = gatt
             mainHandler.postDelayed({
@@ -366,10 +392,10 @@ class TelemetryService : Service() {
         connected = true
         mainHandler.removeCallbacksAndMessages(TIMEOUT)
         mainHandler.removeCallbacksAndMessages(RETRY)
-        val message = if (usbTransport) {
-            getString(R.string.status_usb)
-        } else {
-            getString(R.string.status_connected, currentName ?: currentAddress.orEmpty())
+        val message = when {
+            usbTransport -> getString(R.string.status_usb)
+            wifiTransport -> getString(R.string.status_wifi)
+            else -> getString(R.string.status_connected, currentName ?: currentAddress.orEmpty())
         }
         TelemetryBus.setLink(TelemetryBus.Link.Status.CONNECTED, message)
         updateNotification(message)
@@ -399,6 +425,10 @@ class TelemetryService : Service() {
     private val pumpRetry = Runnable { pumpCommands() }
 
     private fun enqueueCommand(command: String) {
+        if (wifiTransport) {
+            dispatchWifi(command)
+            return
+        }
         if (command == SignalProtocol.CMD_PULS && commands.lastOrNull() == SignalProtocol.CMD_PULS) return
         if (command == SignalProtocol.CMD_VLST && (commandInFlight == command || commands.contains(command))) return
         commands.addLast(command)
@@ -711,15 +741,15 @@ class TelemetryService : Service() {
 
     private val usbListener = object : UsbBoard.Listener {
         override fun onPortOpen() {
-            mainHandler.post { onUsbWaiting() }
+            mainHandler.post { if (boardLink() == BoardLink.USB) onUsbWaiting() }
         }
 
         override fun onSessionUp() {
-            mainHandler.post { onUsbSession() }
+            mainHandler.post { if (boardLink() == BoardLink.USB) onUsbSession() }
         }
 
         override fun onLogMode() {
-            mainHandler.post { onUsbLogs() }
+            mainHandler.post { if (boardLink() == BoardLink.USB) onUsbLogs() }
         }
 
         override fun onPortClosed() {
@@ -769,7 +799,7 @@ class TelemetryService : Service() {
         stopSession()
         decoder.reset()
         snapshot = Telemetry()
-        if (SettingsStore(this).load()?.usbLink == true) {
+        if (boardLink() == BoardLink.USB) {
             TelemetryBus.setLink(
                 TelemetryBus.Link.Status.CONNECTING,
                 getString(R.string.status_usb_waiting),
@@ -783,6 +813,107 @@ class TelemetryService : Service() {
         }
         TelemetryBus.setLink(TelemetryBus.Link.Status.DISCONNECTED, getString(R.string.link_idle))
         updateNotification(getString(R.string.notif_waiting))
+    }
+
+    private fun boardLink(): BoardLink {
+        return SettingsStore(this).load()?.link ?: BoardLink.BLUETOOTH
+    }
+
+    private fun startWifi() {
+        if (wifi == null) wifi = WifiBoard(this, wifiListener)
+        wifi?.start()
+    }
+
+    private fun stopWifi() {
+        wifi?.stop()
+        wifi = null
+        wifiTransport = false
+    }
+
+    private fun dispatchWifi(command: String) {
+        val board = wifi ?: return
+        when {
+            command == SignalProtocol.CMD_VLST -> board.requestVehicles()
+            command.startsWith("VSET:") -> {
+                val id = command.removePrefix("VSET:").substringBefore(';').trim()
+                if (id.isNotEmpty()) board.selectVehicle(id)
+            }
+        }
+    }
+
+    private fun applyWifiState(json: String) {
+        val obj = try {
+            JSONObject(json)
+        } catch (_: Exception) {
+            return
+        }
+        val sample = Telemetry(
+            rpm = jsonNumber(obj, "rpm"),
+            speed = jsonNumber(obj, "speed"),
+            gear = obj.optString("gear").ifBlank { null },
+            temp = jsonNumber(obj, "temp"),
+            fuel = jsonNumber(obj, "fuel"),
+            lights = when (obj.optString("lights")) {
+                "габариты" -> 1
+                "ближний" -> 2
+                "дальний" -> 3
+                else -> 0
+            },
+            turnLeft = obj.optBoolean("left"),
+            turnRight = obj.optBoolean("right"),
+        )
+        snapshot = sample
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastLogAt > 1_000) {
+            lastLogAt = now
+            updateNotification(
+                "rpm ${snapshot.rpm?.toInt() ?: "—"} · ${snapshot.speed?.toInt() ?: "—"} км/ч",
+            )
+        }
+        TelemetryBus.publish(snapshot)
+    }
+
+    private fun jsonNumber(obj: JSONObject, key: String): Double? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val value = obj.optDouble(key)
+        return if (value.isNaN()) null else value
+    }
+
+    private val wifiListener = object : WifiBoard.Listener {
+        override fun onWaiting(message: String) {
+            mainHandler.post {
+                if (boardLink() != BoardLink.WIFI) return@post
+                if (connected) stopSession()
+                wifiTransport = false
+                connected = false
+                connecting = true
+                TelemetryBus.setLink(TelemetryBus.Link.Status.CONNECTING, message)
+                updateNotification(message)
+            }
+        }
+
+        override fun onReady() {
+            mainHandler.post {
+                if (boardLink() != BoardLink.WIFI) return@post
+                wifiTransport = true
+                if (!connected) markConnected()
+            }
+        }
+
+        override fun onState(json: String) {
+            mainHandler.post {
+                if (!wifiTransport) return@post
+                applyWifiState(json)
+            }
+        }
+
+        override fun onText(json: String) {
+            mainHandler.post {
+                if (!wifiTransport) return@post
+                handleReply(json)
+                finishVehicleCommand()
+            }
+        }
     }
 
     private fun bluetoothAdapter(): BluetoothAdapter? {

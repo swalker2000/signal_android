@@ -5,6 +5,12 @@ import android.util.Log
 import org.json.JSONObject
 import java.io.File
 
+enum class BoardLink {
+    USB,
+    BLUETOOTH,
+    WIFI,
+}
+
 class SettingsStore(context: Context) {
     private val app = context.applicationContext
     private val storage = app.createDeviceProtectedStorageContext()
@@ -18,7 +24,7 @@ class SettingsStore(context: Context) {
         val deviceName: String,
         val htmlFile: String,
         val autostart: Boolean,
-        val usbLink: Boolean,
+        val link: BoardLink,
         val serverUrl: String,
         val serverLogin: String,
         val serverPassword: String,
@@ -69,7 +75,11 @@ class SettingsStore(context: Context) {
     }
 
     fun linkConfigured(settings: AppSettings? = load()): Boolean {
-        return bluetoothConfigured(settings) || settings?.usbLink == true
+        return when (settings?.link) {
+            BoardLink.USB, BoardLink.WIFI -> true
+            BoardLink.BLUETOOTH -> bluetoothConfigured(settings)
+            null -> false
+        }
     }
 
     fun isReady(settings: AppSettings? = load()): Boolean {
@@ -182,8 +192,11 @@ class SettingsStore(context: Context) {
         return edit { json -> json.put("autostart", autostart) }
     }
 
-    fun saveUsbLink(enabled: Boolean): AppSettings {
-        return edit { json -> json.put("usbLink", enabled) }
+    fun saveLink(link: BoardLink): AppSettings {
+        return edit { json ->
+            json.put("link", link.name.lowercase())
+            json.put("usbLink", link == BoardLink.USB)
+        }
     }
 
     fun saveServer(url: String, login: String, password: String): AppSettings {
@@ -275,13 +288,22 @@ class SettingsStore(context: Context) {
         return File(dashboardDir, safe)
     }
 
+    private fun readLink(json: JSONObject): BoardLink {
+        return when (json.optString("link")) {
+            "usb" -> BoardLink.USB
+            "wifi" -> BoardLink.WIFI
+            "bluetooth" -> BoardLink.BLUETOOTH
+            else -> if (json.optBoolean("usbLink", false)) BoardLink.USB else BoardLink.BLUETOOTH
+        }
+    }
+
     private fun parse(json: JSONObject): AppSettings {
         return AppSettings(
             deviceAddress = json.optString("deviceAddress"),
             deviceName = json.optString("deviceName"),
             htmlFile = json.optString("htmlFile"),
             autostart = json.optBoolean("autostart", true),
-            usbLink = json.optBoolean("usbLink", false),
+            link = readLink(json),
             serverUrl = json.optString("serverUrl").ifBlank { DEFAULT_SERVER_URL },
             serverLogin = json.optString("serverLogin"),
             serverPassword = json.optString("serverPassword"),

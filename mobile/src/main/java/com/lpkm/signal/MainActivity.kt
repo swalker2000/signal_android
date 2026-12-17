@@ -30,6 +30,8 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -59,7 +61,7 @@ class MainActivity : AppCompatActivity() {
     private var scanning = false
     private var settingsBusy = false
     private var ignoreAutostart = false
-    private var ignoreUsbLink = false
+    private var ignoreLink = false
     private var ioToken = 0
     private var selectedAddress: String? = null
     private var selectedName: String? = null
@@ -270,14 +272,31 @@ class MainActivity : AppCompatActivity() {
         binding.settings.screensReplace.setOnClickListener { confirmReplaceScreens() }
         binding.settings.screensMissing.setOnClickListener { downloadScreens(replace = false) }
         binding.settings.scanButton.setOnClickListener { ensurePermissions { startScan() } }
-        binding.settings.usbLink.setOnCheckedChangeListener { _, checked ->
-            if (ignoreUsbLink) return@setOnCheckedChangeListener
-            store.saveUsbLink(checked)
-            askedVehiclesAt = 0L
-            handler.removeCallbacks(vehicleWait)
-            TelemetryService.start(this, selectedAddress, selectedName)
-            renderVehicles()
-            refreshMenu()
+        ignoreLink = true
+        binding.settings.linkMode.adapter = ArrayAdapter(
+            this,
+            R.layout.item_spinner,
+            listOf(
+                getString(R.string.link_usb),
+                getString(R.string.link_bluetooth),
+                getString(R.string.link_wifi),
+            ),
+        ).also { it.setDropDownViewResource(R.layout.item_spinner) }
+        ignoreLink = false
+        binding.settings.linkMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (ignoreLink) return
+                val mode = BoardLink.entries.getOrNull(position) ?: return
+                if (store.load()?.link == mode) return
+                store.saveLink(mode)
+                askedVehiclesAt = 0L
+                handler.removeCallbacks(vehicleWait)
+                TelemetryService.start(this@MainActivity, selectedAddress, selectedName)
+                renderVehicles()
+                refreshMenu()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
         binding.settings.autostart.setOnCheckedChangeListener { _, checked ->
             refreshAutostartButton()
@@ -416,18 +435,26 @@ class MainActivity : AppCompatActivity() {
         } else {
             getString(R.string.menu_screen_missing)
         }
-        val usbUp = TelemetryBus.link.status == TelemetryBus.Link.Status.CONNECTED &&
-            TelemetryBus.link.message == getString(R.string.status_usb)
-        val bluetoothStatus = when {
-            usbUp -> getString(R.string.status_usb)
-            saved?.usbLink == true -> getString(R.string.status_usb_waiting)
-            store.bluetoothConfigured(saved) -> {
+        val linkUp = TelemetryBus.link.status == TelemetryBus.Link.Status.CONNECTED
+        val bluetoothStatus = when (saved?.link) {
+            BoardLink.USB -> if (linkUp) {
+                getString(R.string.status_usb)
+            } else {
+                getString(R.string.status_usb_waiting)
+            }
+            BoardLink.WIFI -> if (linkUp) {
+                getString(R.string.status_wifi)
+            } else {
+                getString(R.string.status_wifi_waiting)
+            }
+            else -> if (store.bluetoothConfigured(saved)) {
                 val device = saved?.deviceName?.ifBlank { saved.deviceAddress }.orEmpty()
                 val vehicle = TelemetryBus.vehicles.currentName?.takeIf { it.isNotBlank() }
                     ?: saved?.vehicleName?.takeIf { it.isNotBlank() }
                 listOf(device, vehicle).filter { !it.isNullOrBlank() }.joinToString(" · ")
+            } else {
+                getString(R.string.menu_bluetooth_missing)
             }
-            else -> getString(R.string.menu_bluetooth_missing)
         }
         paintMenu(binding.settings.menuServer, R.string.menu_server, serverStatus, !store.serverConfigured(saved))
         paintMenu(binding.settings.menuScreens, R.string.menu_screens, screenStatus, !store.screenConfigured(saved))
@@ -435,7 +462,7 @@ class MainActivity : AppCompatActivity() {
             binding.settings.menuBluetooth,
             R.string.menu_bluetooth,
             bluetoothStatus,
-            !store.linkConfigured(saved) && !usbUp,
+            !store.linkConfigured(saved) && !linkUp,
         )
         paintMenu(binding.settings.menuPanel, R.string.menu_panel, getString(R.string.menu_panel_hint), false)
     }
@@ -646,9 +673,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.panel_need_screen, Toast.LENGTH_SHORT).show()
             return
         }
-        val usbUp = TelemetryBus.link.status == TelemetryBus.Link.Status.CONNECTED &&
-            TelemetryBus.link.message == getString(R.string.status_usb)
-        if (!store.linkConfigured(saved) && !usbUp) {
+        if (!store.linkConfigured(saved)) {
             Toast.makeText(this, R.string.panel_need_bluetooth, Toast.LENGTH_SHORT).show()
             return
         }
@@ -680,16 +705,15 @@ class MainActivity : AppCompatActivity() {
         refreshAutostartButton()
         val knownAddress = selectedAddress
         val knownName = selectedName
-        val useUsb = binding.settings.usbLink.isChecked
+        val mode = store.load()?.link
+        val linkReady = mode == BoardLink.USB || mode == BoardLink.WIFI || !knownAddress.isNullOrBlank()
         if (!askedPermissions) {
             askedPermissions = true
             ensurePermissions {
-                if (useUsb || !knownAddress.isNullOrBlank()) {
-                    TelemetryService.start(this, knownAddress, knownName)
-                }
+                if (linkReady) TelemetryService.start(this, knownAddress, knownName)
                 startScan()
             }
-        } else if (useUsb || !knownAddress.isNullOrBlank()) {
+        } else if (linkReady) {
             ensurePermissions { TelemetryService.start(this, knownAddress, knownName) }
         }
     }
@@ -712,11 +736,11 @@ class MainActivity : AppCompatActivity() {
         selectedAddress = saved?.deviceAddress?.takeIf { it.isNotBlank() }
         selectedName = saved?.deviceName?.takeIf { it.isNotBlank() }
         ignoreAutostart = true
-        ignoreUsbLink = true
+        ignoreLink = true
         binding.settings.autostart.isChecked = saved?.autostart ?: true
-        binding.settings.usbLink.isChecked = saved?.usbLink == true
+        binding.settings.linkMode.setSelection((saved?.link ?: BoardLink.BLUETOOTH).ordinal)
         ignoreAutostart = false
-        ignoreUsbLink = false
+        ignoreLink = false
     }
 
     private fun seedSelectedDevice() {
@@ -1012,7 +1036,8 @@ class MainActivity : AppCompatActivity() {
                 when {
                     state.loaded || timedOut -> R.string.vehicle_unsupported
                     connected -> R.string.vehicle_loading
-                    binding.settings.usbLink.isChecked -> R.string.vehicle_usb_waiting
+                    store.load()?.link == BoardLink.USB -> R.string.vehicle_usb_waiting
+                    store.load()?.link == BoardLink.WIFI -> R.string.vehicle_wifi_waiting
                     else -> R.string.vehicle_need_link
                 },
             )
